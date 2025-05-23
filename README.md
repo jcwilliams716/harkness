@@ -14,7 +14,7 @@ A multi-agent socratic roundtable debate tool for supplementary investment dilig
 - Corpus of canonical VC wisdom (Paul Graham, Naval, etc.)
 
 ### How to Run
-Harkness: Multi-agent investment diligence system. python -m agenticdiligence_socratic.agents.debate "Should we invest in XYZ?"
+python -m agenticdiligence_socratic.agents.debate "Should we invest in XYZ?"
 
 ### Feedback & Training
 Feedback is stored per-agent and improves response quality over time via a meta-agent grader.
