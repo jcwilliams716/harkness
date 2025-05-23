@@ -5,29 +5,29 @@ from agenticdiligence_socratic.agents.personas import create_socratic_agent
 def main():
     print("🔥 Starting Agentic Diligence System...")
 
-    # Path to your data directory
+    # Load documents from /data
     data_path = os.path.join(os.path.dirname(__file__), "data")
-    
-    # Load documents
     print(f"📂 Loading documents from: {data_path}")
     documents = load_files_from_directory(data_path)
-    
-    # PREVIEW first 3 loaded documents
+
+    # Preview a few docs
     for i, doc in enumerate(documents[:3]):
-        print(f"\n--- Document {i+1} ---")
-        print(doc.page_content[:1000])  # Show first 1000 characters
+        print(f"\n--- Document {i+1} ---\n{doc.page_content[:1000]}")
 
     print(f"\n✅ Loaded {len(documents)} documents.")
     for doc in documents:
         print(f"- {doc.metadata.get('source', 'Unknown Source')}")
 
-    # Initialize and run agent
+    # Create and run the Socratic agent
     print("\n🤖 Launching Socratic Agent...")
     agent = create_socratic_agent(documents)
-    response = agent.run("What is Tesla’s outlook for 2025?")
-    
-    print("\n🔍 Agent Response:")
-    print(response)
+
+    question = "What is Tesla’s 2025 business outlook?"
+    print(f"\n🧠 Asking: {question}")
+    answer = agent.run(question)
+
+    print("\n📝 Agent Response:\n")
+    print(answer)
 
 if __name__ == "__main__":
     main()
