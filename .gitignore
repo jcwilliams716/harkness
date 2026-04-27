@@ -1,4 +1,30 @@
-output/
+# Python
 __pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Environment / secrets
 .env
+.env.*
+*.key
+*.pem
+
+# Runtime output
+harkness_v2/output/
+harkness_v2/feedback_logs/
+
+# OS / editor
 .DS_Store
+.vscode/
+.idea/
+
+# Things we're intentionally not pushing right now
+_CodeArchive/
+__Previous Reports/
+_StartGuide.md
+
+# Confidential — never push
+harkness_v2/data/
