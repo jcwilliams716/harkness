@@ -1,0 +1,10 @@
+output/
+__pycache__/
+.env
+.DS_Store
+data/
+data/
+output/
+checkpoints/
+intake/
+output/
