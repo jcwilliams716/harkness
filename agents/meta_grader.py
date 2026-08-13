@@ -6,11 +6,7 @@
 #   3. DD summary organized by diligence area
 #   4. Agent scorecard (retained for internal quality tracking)
 
-import anthropic
-import json
-
-client = anthropic.Anthropic()
-MODEL = "claude-opus-4-6"
+from utils import llm
 
 
 # ── Prompt 1: IC Memo Synthesis ───────────────────────────────────────────────
@@ -398,40 +394,17 @@ def run_crux_debate(responses: list[dict], deal_data: dict, max_cruxes: int = 3)
     """
     positions_text = _compress_responses(responses)
     print("  [Moderator] Surfacing and debating cruxes...")
-    raw = _call_claude(
-        CRUX_DEBATE_PROMPT.format(
+    raw = llm.call(
+        system="You are a roundtable moderator. Find genuine, decision-relevant disagreements, "
+               "argue both sides at their strongest, and resolve them with reasoning. Return only valid JSON.",
+        user=CRUX_DEBATE_PROMPT.format(
             company_name=deal_data.get("company_name", "Unknown"),
             positions_text=positions_text,
             max_cruxes=max_cruxes,
         ),
-        system="You are a roundtable moderator. Find genuine, decision-relevant disagreements, "
-               "argue both sides at their strongest, and resolve them with reasoning. Return only valid JSON.",
         max_tokens=3000,
     )
-    return _parse_json(raw, "_raw_crux_debate")
-
-
-def _call_claude(prompt: str, system: str, max_tokens: int = 6000) -> str:
-    response = client.messages.create(
-        model=MODEL,
-        max_tokens=max_tokens,
-        temperature=0.2,
-        system=system,
-        messages=[{"role": "user", "content": prompt}],
-    )
-    raw = response.content[0].text.strip()
-    if raw.startswith("```"):
-        raw = raw.split("\n", 1)[1]
-        if raw.endswith("```"):
-            raw = raw.rsplit("```", 1)[0]
-    return raw.strip()
-
-
-def _parse_json(raw: str, fallback_key: str = "_raw") -> dict:
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError:
-        return {fallback_key: raw, "_parse_error": True}
+    return llm.parse_json(raw, "_raw_crux_debate")
 
 
 def _compress_responses(responses: list[dict]) -> str:
@@ -489,14 +462,14 @@ def synthesize_memo(
         debate_context=debate_context or "ROUNDTABLE DEBATE: None recorded for this round.",
         prior_context=prior_context or "None — this is Round 1.",
     )
-    memo_raw = _call_claude(
-        memo_prompt,
+    memo_raw = llm.call(
         system="You are a senior investment partner at Infinite Capital writing a definitive IC memo. "
                "Be opinionated, specific, and direct. Write in first person plural (we/our). "
                "Return only valid JSON.",
+        user=memo_prompt,
         max_tokens=6000,
     )
-    memo = _parse_json(memo_raw, "_raw_memo")
+    memo = llm.parse_json(memo_raw, "_raw_memo")
     if "_parse_error" in memo:
         print(f"  [WARN] IC Memo JSON parse failed. Raw output (first 500 chars):\n  {memo_raw[:500]}")
 
@@ -510,13 +483,13 @@ def synthesize_memo(
         prior_questions=prior_q_text,
         agent_names=agent_names,
     )
-    questions_raw = _call_claude(
-        question_prompt,
+    questions_raw = llm.call(
         system="You are a senior investment partner curating a diligence question bank. "
                "Be specific, prioritized, and non-duplicative. Return only valid JSON.",
+        user=question_prompt,
         max_tokens=4000,
     )
-    questions = _parse_json(questions_raw, "_raw_questions")
+    questions = llm.parse_json(questions_raw, "_raw_questions")
     if "_parse_error" in questions:
         print(f"  [WARN] Question Bank JSON parse failed. Raw (first 300 chars):\n  {questions_raw[:300]}")
 
@@ -526,13 +499,13 @@ def synthesize_memo(
         company_name=company,
         responses_text=compressed,
     )
-    dd_raw = _call_claude(
-        dd_prompt,
+    dd_raw = llm.call(
         system="You are a senior investment analyst writing a structured DD summary. "
                "Be factual, organized, and cite sources. Return only valid JSON.",
+        user=dd_prompt,
         max_tokens=4000,
     )
-    dd_summary = _parse_json(dd_raw, "_raw_dd")
+    dd_summary = llm.parse_json(dd_raw, "_raw_dd")
     if "_parse_error" in dd_summary:
         print(f"  [WARN] DD Summary JSON parse failed. Raw (first 300 chars):\n  {dd_raw[:300]}")
 
@@ -589,8 +562,12 @@ def format_memo_for_display(synthesis: dict) -> str:
 # is meant to be run when a deal clears the initial screen, not on every pass.
 # ══════════════════════════════════════════════════════════════════════════════
 
-LONGFORM_MODEL = "claude-opus-4-6"  # swap to an Opus string for max depth
+LONGFORM_SYSTEM = ("You are the lead author of an institutional long-form diligence memo. "
+                   "Write dense, specific, textbook-quality prose. No em dashes. Return only valid JSON.")
 
+# Shared, cacheable prefix for all three long-form parts. It carries the rules,
+# the analyst positions, the resolved debate, and the raw data room text — the
+# same ~15-20k tokens on every part — so Parts B and C read it from cache.
 _LONGFORM_RULES = """You are the lead author of Infinite Capital's long-form diligence memo on {company_name}. This is not a summary. It is a textbook on the company, written so a partner who reads it understands the business, the science, the market, and the risks as well as someone who spent a month on it.
 
 Write in clean, dense, institutional prose. Specificity is everything: every claim carries a number, a name, a date, a mechanism, or a cited source from the data room. No filler, no marketing language, no em dashes. Where the data room is silent, say so and flag it as a gap rather than inventing. Prefer several substantial paragraphs per field over thin ones. You are condensing a full data room into the definitive reference document.
@@ -610,43 +587,45 @@ RAW DATA ROOM TEXT (excerpt):
 Return ONLY valid JSON (no markdown fences). Prose fields should be full multi-paragraph text. Use \\n\\n to separate paragraphs and lines beginning with "- " for bullets."""
 
 
-_LF_PART_A = _LONGFORM_RULES + """
+# Per-part task text. Never .format()-ed, so the JSON braces stay single. Appended
+# after the cached shared prefix above.
+_LF_A_TASK = """
 
 Produce this JSON for PART A (executive layer + framing):
 
-{{
+{
   "company_one_liner": "One sentence: what the company is.",
-  "tldr": {{
+  "tldr": {
     "what_it_is": "Two to three paragraphs in plain English: what the company does, how the product works, how it makes money, who buys it, and where it is today.",
     "recommendation": "One paragraph: INVEST (with position size) / PASS / NEEDS MORE DILIGENCE, the conviction level out of 10, and the core rationale.",
     "core_takeaways": ["6 to 8 of the most important things a partner must know, each a full specific sentence."],
     "key_flags": ["6 to 8 concrete risks or red flags, each specific enough to act on."],
     "investment_considerations": ["4 to 6 considerations that should drive the decision, each a full sentence."],
-    "agent_takes": [{{ "agent": "agent name", "take": "That analyst's single sharpest conclusion, one or two sentences." }}]
-  }},
+    "agent_takes": [{ "agent": "agent name", "take": "That analyst's single sharpest conclusion, one or two sentences." }]
+  },
   "company_overview": "Long. What they do in depth, the founding story and timeline, the current stage and traction, the business model mechanics, and what makes the company structurally interesting.",
   "industry_and_market": "Long. The industry structure and value chain, the demand drivers, TAM/SAM/SOM with explicit methodology and numbers, the sub-markets, and how the market is changing.",
   "niche_and_positioning": "Long. The specific wedge, the ideal customer, why this position is defensible or not, and how the company intends to expand from it."
-}}"""
+}"""
 
 
-_LF_PART_B = _LONGFORM_RULES + """
+_LF_B_TASK = """
 
 Produce this JSON for PART B (technology and moat):
 
-{{
+{
   "the_science": "Long. The underlying scientific or engineering mechanism in real detail, why it works, what physical or technical principles it relies on, the state of validation (lab, pilot, production), and the specific evidence in the data room. Cite sources.",
   "technology_and_product": "Long. The product itself, the architecture, the roadmap and its realism given team and capital, the build-versus-buy decisions, and the single technical decision that most determines success.",
   "ip_and_defensibility": "Long. Patents (filed, granted, pending), trade secrets, data or process advantages, and an honest assessment of how durable the moat is and what could erode it.",
   "competition": "Long. Named competitors and adjacent players, a concrete comparison on the dimensions that matter, where this company wins and loses, and the most dangerous competitive threat."
-}}"""
+}"""
 
 
-_LF_PART_C = _LONGFORM_RULES + """
+_LF_C_TASK = """
 
 Produce this JSON for PART C (business, financials, risk):
 
-{{
+{
   "business_model_and_unit_economics": "Long. Revenue model, pricing, contract structure, gross margin, CAC/LTV or the relevant equivalents, and what the unit economics look like at scale versus today.",
   "capex_and_capital_intensity": "Long. The capex required to reach scale, capital intensity of the model, the funding still needed beyond this round, and how that gets financed.",
   "scalability": "Long. Operational and manufacturing scalability, the binding bottlenecks, and what has to be true for the company to scale.",
@@ -654,29 +633,30 @@ Produce this JSON for PART C (business, financials, risk):
   "team": "Long. Founders, key executives, board, and advisors by name with their relevant track records, plus the most important gaps in the team.",
   "regulatory_environment": "Long. The regulatory landscape, required approvals and timelines, export-control or ITAR exposure if relevant, and the biggest regulatory risk and tailwind.",
   "valuation_and_deal_terms": "Long. The round, valuation versus comps, instrument and terms, expected ownership, and Infinite Capital's structuring view.",
-  "risks_and_mitigants": [{{ "risk": "specific risk", "severity": "Fatal/High/Medium/Low", "mitigant": "the realistic mitigant or why there is none", "our_view": "our honest assessment" }}],
+  "risks_and_mitigants": [{ "risk": "specific risk", "severity": "Fatal/High/Medium/Low", "mitigant": "the realistic mitigant or why there is none", "our_view": "our honest assessment" }],
   "scenario_and_returns": "Long. The downside, base, and upside scenarios with probabilities and return multiples, and the most likely exit paths and timing.",
   "adjacent_opportunities": "Long. The optionality and expansion vectors beyond the core, and how much they should factor into conviction today.",
   "open_questions": ["The most important unresolved diligence questions, each a full sentence."]
-}}"""
+}"""
 
 
-def _run_longform_part(prompt_template, company, positions_text, debate_context,
+def _run_longform_part(task, company, positions_text, debate_context,
                        raw_text, prior_context, max_tokens=8000):
-    prompt = prompt_template.format(
+    # The shared prefix is identical across Parts A/B/C, so it is cached once and
+    # reused. Only the small per-part task text below the breakpoint changes.
+    shared = _LONGFORM_RULES.format(
         company_name=company,
         positions_text=positions_text,
         debate_context=debate_context or "ROUNDTABLE DEBATE: none recorded.",
         raw_text=raw_text[:38000],
         prior_context=prior_context or "",
     )
-    raw = _call_claude(
-        prompt,
-        system="You are the lead author of an institutional long-form diligence memo. "
-               "Write dense, specific, textbook-quality prose. No em dashes. Return only valid JSON.",
+    raw = llm.call(
+        system=LONGFORM_SYSTEM,
+        user=llm.cached_user(shared, task),
         max_tokens=max_tokens,
     )
-    return _parse_json(raw, "_raw_longform")
+    return llm.parse_json(raw, "_raw_longform")
 
 
 def synthesize_longform(question, responses, deal_data, raw_text="",
@@ -692,11 +672,11 @@ def synthesize_longform(question, responses, deal_data, raw_text="",
     company = deal_data.get("company_name", "Unknown")
 
     print("\n  [Long-Form] Part A — executive layer and framing...")
-    a = _run_longform_part(_LF_PART_A, company, positions_text, debate_context, raw_text, prior_context)
+    a = _run_longform_part(_LF_A_TASK, company, positions_text, debate_context, raw_text, prior_context)
     print("  [Long-Form] Part B — technology and moat...")
-    b = _run_longform_part(_LF_PART_B, company, positions_text, debate_context, raw_text, prior_context)
+    b = _run_longform_part(_LF_B_TASK, company, positions_text, debate_context, raw_text, prior_context)
     print("  [Long-Form] Part C — business, financials, risk...")
-    c = _run_longform_part(_LF_PART_C, company, positions_text, debate_context, raw_text, prior_context)
+    c = _run_longform_part(_LF_C_TASK, company, positions_text, debate_context, raw_text, prior_context)
 
     merged = {}
     for part in (a, b, c):

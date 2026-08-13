@@ -3,12 +3,10 @@
 # Each agent receives ONLY the data relevant to their extraction_focus,
 # ensuring responses are grounded in specific deal details.
 
-import anthropic
 import json
 import os
 
-client = anthropic.Anthropic()
-MODEL = "claude-opus-4-6"
+from utils.llm import client, MODEL, parse_json
 
 
 def extract_deal_data(documents: list[dict]) -> dict:
@@ -103,19 +101,10 @@ DOCUMENTS:
     )
 
     raw_text = response.content[0].text.strip()
-
-    # Clean up any markdown fences
-    if raw_text.startswith("```"):
-        raw_text = raw_text.split("\n", 1)[1]
-    if raw_text.endswith("```"):
-        raw_text = raw_text.rsplit("```", 1)[0]
-    raw_text = raw_text.strip()
-
-    try:
-        return json.loads(raw_text)
-    except json.JSONDecodeError:
+    deal_data = parse_json(raw_text, "_raw_extraction")
+    if deal_data.get("_parse_error"):
         print(f"[WARN] Failed to parse extraction JSON. Raw output:\n{raw_text[:500]}")
-        return {"_raw_extraction": raw_text, "_parse_error": True}
+    return deal_data
 
 
 def get_agent_context(deal_data: dict, extraction_focus: list[str]) -> str:

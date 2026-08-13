@@ -24,10 +24,10 @@ import sys
 import json
 import time
 import shutil
-import anthropic
 from datetime import datetime
 from typing import Optional
 
+from utils import llm
 from agents.personas import AGENT_PROFILES, MEMO_SECTIONS
 from agents.feedback_memory import save_feedback, format_feedback_for_prompt
 from agents.meta_grader import (
@@ -45,7 +45,6 @@ from utils.diligence_state import (
     get_delta_summary,
 )
 
-client = anthropic.Anthropic()
 OUTPUT_DIR = "output"
 CHECKPOINT_DIR = "checkpoints"
 INTAKE_DIR = "intake"
@@ -59,6 +58,10 @@ DEBATE_AGENTS = ["The Dialectician", "The Structurer"]
 
 # How many genuine cruxes the moderator may surface per round. Tunable.
 MAX_CRUXES = 3
+
+# Each independent analyst appends its own ~450-word executive cut after this
+# marker, in the same call — so we no longer pay for a separate compression call.
+EXEC_CUT_MARKER = "===EXECUTIVE CUT==="
 
 
 # ─── Infinite Capital Investment Framework ────────────────────────────────────
@@ -142,18 +145,31 @@ def run_agent(profile, question, deal_context, prior_responses=None,
                         provisional consensus / resolved cruxes (debate_context).
                         Used for the Dialectician and Structurer.
     """
-    system_parts = [profile["system_prompt"]]
+    # Shared, cacheable system prefix: identical for every analyst in a round
+    # (investor framework + the same raw document excerpts). Marking it as a cache
+    # breakpoint lets the 2nd..Nth analyst read it from cache at ~10% of the cost.
+    shared_parts = []
     if investor_context:
-        system_parts.append(f"\n\n{investor_context}")
+        shared_parts.append(investor_context)
+    if raw_doc_snippets:
+        shared_parts.append(
+            "RAW DOCUMENT EXCERPTS (shared reference for all analysts):\n"
+            f"{raw_doc_snippets[:8000]}"
+        )
+    shared_system = "\n\n".join(shared_parts)
+
+    persona_parts = [profile["system_prompt"]]
     feedback_str = format_feedback_for_prompt(profile["name"])
     if feedback_str:
-        system_parts.append(f"\n\n{feedback_str}")
-    system_message = "\n".join(system_parts)
+        persona_parts.append(feedback_str)
+    persona_system = "\n\n".join(persona_parts)
+
+    # Persona/feedback sit after the cache breakpoint, so they can vary per agent
+    # without breaking the shared cached prefix.
+    system = llm.system_blocks(shared_system, persona_system) if shared_system.strip() else persona_system
 
     user_parts = [f"DEBATE QUESTION: {question}"]
     user_parts.append(f"\n\nSTRUCTURED DEAL DATA (your focus area):\n{deal_context}")
-    if raw_doc_snippets:
-        user_parts.append(f"\n\nRAW DOCUMENT EXCERPTS:\n{raw_doc_snippets[:8000]}")
     if prior_diligence_context:
         user_parts.append(prior_diligence_context)
 
@@ -161,7 +177,9 @@ def run_agent(profile, question, deal_context, prior_responses=None,
         if prior_responses:
             user_parts.append("\n\nINDEPENDENT ANALYST POSITIONS (formed without seeing each other):")
             for pr in prior_responses:
-                user_parts.append(f"\n--- {pr['name']} ---\n{pr['response']}")
+                # Executive cut carries the gist for far fewer tokens than the full text.
+                peer_text = pr.get("executive_cut") or pr.get("response", "")
+                user_parts.append(f"\n--- {pr['name']} ---\n{peer_text}")
         if debate_context:
             user_parts.append(f"\n\n{debate_context}")
         user_parts.append(
@@ -176,70 +194,37 @@ def run_agent(profile, question, deal_context, prior_responses=None,
             "every item in your extraction mandate, fully answer the diligence questions you own, "
             "quantify wherever the documents allow, and explicitly flag what is missing from the "
             "data room. Be specific to THIS deal. Do not hedge or defer to a later round.\n\n"
-            "FINALLY — end your response with:\n"
+            "FINALLY — end your response with two labeled sections, in this exact order:\n"
             "**TOP 5 MANDATORY QUESTIONS**:\n"
-            "The 5 most important unanswered questions that would change your assessment.\n"
-            "Must be specific to YOUR domain, not already answered in the documents.\n"
-            "Format: [PRIORITY X] Question | Why this is gating for my analysis"
+            "The 5 most important unanswered questions that would change your assessment. "
+            "Specific to YOUR domain, not already answered in the documents. "
+            "Format: [PRIORITY X] Question | Why this is gating for my analysis\n\n"
+            f"Then a line containing exactly:\n{EXEC_CUT_MARKER}\n"
+            "followed by a 400-500 word EXECUTIVE CUT for the investment committee: a sharp "
+            "distillation, not a summary. Keep only what is specific, data-driven, and decision-"
+            "relevant. Preserve your recommendation, key numbers, the single most important risk, "
+            "the single most important upside, and your top 3 mandatory diligence questions. "
+            "Clean institutional prose, no bullet soup."
         )
 
     user_message = "\n".join(user_parts)
-    response = _call_with_retry(
-        client=client,
-        model="claude-opus-4-6",
+    return llm.call(
+        system=system,
+        user=user_message,
         max_tokens=max_tokens,
         temperature=profile.get("temperature", 0.3),
-        system=system_message,
-        messages=[{"role": "user", "content": user_message}],
     )
-    return response.content[0].text.strip()
 
 
-def _call_with_retry(client, max_retries=5, **kwargs):
-    for attempt in range(max_retries):
-        try:
-            return client.messages.create(**kwargs)
-        except (anthropic.RateLimitError, anthropic.APIError) as e:
-            if "rate_limit" in str(e).lower() or "429" in str(e) or isinstance(e, anthropic.RateLimitError):
-                wait = min(15 * (2 ** attempt), 120)
-                print(f"    [RATE LIMIT] Waiting {wait}s ({attempt+1}/{max_retries})...")
-                time.sleep(wait)
-            else:
-                raise
-    raise Exception(f"Failed after {max_retries} retries")
-
-
-def self_edit_response(profile: dict, full_response: str) -> str:
-    """
-    Ask each agent to distill its own full analysis into a 400-500 word executive cut.
-    The agent decides what matters most — preserving quality while keeping
-    meta-grader input within token budget. Full response stored for longform memo.
-    """
-    prompt = (
-        "You just wrote the following investment analysis:\n\n"
-        f"{full_response}\n\n"
-        "---\n\n"
-        "Now produce a sharp EXECUTIVE CUT for the investment committee. "
-        "Target 400-500 words. This is a distillation, not a summary. "
-        "Keep only insights that are specific, data-driven, and decision-relevant. "
-        "Cut generic commentary, hedging, and anything that does not change the INVEST/PASS verdict. "
-        "Preserve: your recommendation, key numbers, the single most important risk, "
-        "the single most important upside, and your top 3 mandatory diligence questions. "
-        "Write in clean institutional prose. No bullet soup."
-    )
-    try:
-        response = _call_with_retry(
-            client=client,
-            model="claude-opus-4-6",
-            max_tokens=700,
-            temperature=0.2,
-            system=profile["system_prompt"],
-            messages=[{"role": "user", "content": prompt}],
-        )
-        return response.content[0].text.strip()
-    except Exception as e:
-        print(f"      [WARN] Self-edit failed for {profile['name']}: {e}. Using truncation.")
-        return full_response[:2500]
+def _split_executive_cut(text: str) -> tuple[str, str]:
+    """Separate an independent analyst's full analysis from the executive cut it
+    now appends inline. Falls back to a truncated body when the marker is absent."""
+    if EXEC_CUT_MARKER in text:
+        body, cut = text.split(EXEC_CUT_MARKER, 1)
+        body, cut = body.strip(), cut.strip()
+        if cut:
+            return body, cut
+    return text.strip(), text.strip()[:2500]
 
 
 def collect_deal_specifics() -> str:
@@ -437,20 +422,21 @@ def run_debate(question=None, data_path=None, selected_agents=None, longform=Tru
                 focus_keys = [kw.split()[0].lower() for kw in profile.get("extraction_mandate", [])]
                 agent_context = get_agent_context(deal_data, focus_keys)
                 try:
-                    response_text = run_agent(
+                    # One call now returns the full analysis AND the executive cut
+                    # (after EXEC_CUT_MARKER); larger budget so both fit.
+                    raw_response = run_agent(
                         profile=profile, question=question, deal_context=agent_context,
                         raw_doc_snippets=raw_snippets, investor_context=investor_context,
                         prior_diligence_context=prior_diligence_context,
-                        mode="independent",
+                        mode="independent", max_tokens=2800,
                     )
+                    response_text, executive_cut = _split_executive_cut(raw_response)
                 except Exception as e:
                     response_text = f"[ERROR] {str(e)}"
+                    executive_cut = response_text
 
                 preview = response_text[:280] + "..." if len(response_text) > 280 else response_text
                 print(f"      {preview}")
-                # Self-edit: agent distills its own analysis to 400-500 words for meta-grader
-                print(f"      [Self-editing for IC memo...]")
-                executive_cut = self_edit_response(profile, response_text)
                 positions.append({
                     "name": profile["name"],
                     "role": profile["role"],
