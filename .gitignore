@@ -1,6 +1,8 @@
 output/
 __pycache__/
 .env
+.venv/
+venv/
 .DS_Store
 data/
 data/
